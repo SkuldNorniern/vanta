@@ -456,7 +456,7 @@ impl Vt {
             (
                 mem::take(&mut self.saved_scrollback),
                 mem::take(&mut self.alt_cells),
-                (self.saved_cx, self.saved_cy),
+                (self.under_alt.0, self.under_alt.1),
             )
         } else {
             (
@@ -470,7 +470,7 @@ impl Vt {
         if self.alt_active {
             self.saved_scrollback = r.scrollback;
             self.alt_cells = r.screen;
-            (self.saved_cx, self.saved_cy) = r.cursor;
+            (self.under_alt.0, self.under_alt.1) = r.cursor;
             // the app's own screen is cut or padded; it redraws on the
             // size change anyway. its cursor line stays on screen
             let shift = (self.cy + 1).saturating_sub(rows);

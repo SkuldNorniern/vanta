@@ -241,6 +241,9 @@ pub struct Vt {
     // ── Alternate screen ───────────────────────────────────────────────────
     /// Whether the alternate screen is currently active.
     alt_active: bool,
+    /// The normal screen's cursor while the alt screen is up. Apart from
+    /// the decsc slot: what an app saves in there must not move the prompt.
+    under_alt: (usize, usize, Pen, ([Charset; 2], usize)),
     /// The alternate screen cell buffer (swapped with `screen` on entry/exit).
     alt_cells: Vec<Row>,
     /// Normal-screen scrollback saved while the alternate screen is active.
@@ -334,6 +337,7 @@ impl Vt {
             scroll_top: 0,
             scroll_bottom: rows - 1,
             alt_active: false,
+            under_alt: (0, 0, Pen::new(), ([Charset::Ascii; 2], 0)),
             alt_cells: Vec::new(),
             saved_scrollback: VecDeque::new(),
             saved_cx: 0,
@@ -781,7 +785,8 @@ impl Vt {
                 let events = mem::take(&mut self.events);
                 let replies = mem::take(&mut self.pending_response);
                 // the old scrollback is gone; line numbers keep counting on
-                let dropped = self.dropped + self.scrollback.len() as u64;
+                let history = self.scrollback.len() + self.saved_scrollback.len();
+                let dropped = self.dropped + history as u64;
                 *self = Self::new(self.cols, self.rows);
                 self.set_palette(*base);
                 self.palette_version = version + 1;
@@ -1121,10 +1126,10 @@ impl Vt {
             7 => self.wraparound = true,
             25 => self.cursor_visible = true,
             66 => self.application_keypad = true,
-            47 => self.enter_alt_screen(false),
-            1047 => self.enter_alt_screen(false),
+            47 => self.enter_alt_screen(),
+            1047 => self.enter_alt_screen(),
             1048 => self.decsc(),
-            1049 => self.enter_alt_screen(true),
+            1049 => self.enter_alt_screen(),
             1000 => self.mouse_tracking = MouseTracking::Press,
             1002 => self.mouse_tracking = MouseTracking::Drag,
             1003 => self.mouse_tracking = MouseTracking::Any,
@@ -1195,13 +1200,11 @@ impl Vt {
         }
     }
 
-    fn enter_alt_screen(&mut self, save_cursor: bool) {
+    fn enter_alt_screen(&mut self) {
         if self.alt_active {
             return;
         }
-        if save_cursor {
-            self.decsc();
-        }
+        self.under_alt = (self.cx, self.cy, self.pen.clone(), (self.charsets, self.gl));
         self.alt_cells = vec![Row::blank(self.cols); self.rows];
         mem::swap(&mut self.screen, &mut self.alt_cells);
         mem::swap(&mut self.scrollback, &mut self.saved_scrollback);
@@ -1227,7 +1230,11 @@ impl Vt {
         self.origin_mode = false;
         self.alt_active = false;
         if restore_cursor {
-            self.decrc();
+            let (cx, cy, pen, charsets) = self.under_alt.clone();
+            self.cx = cx.min(self.cols - 1);
+            self.cy = cy.min(self.rows - 1);
+            self.pen = pen;
+            (self.charsets, self.gl) = charsets;
         }
     }
 
@@ -1357,6 +1364,29 @@ mod tests {
             CellKind::Cluster(s) => s,
             _ => panic!("expected a cluster cell"),
         }
+    }
+
+    #[test]
+    fn nothing_an_app_saves_moves_the_prompt() {
+        for inside in ["\x1b[5;5H\x1b7", "\x1b[!p"] {
+            let mut vt = Vt::new(10, 6);
+            vt.process(format!("abc\x1b[?1049h{inside}\x1b[?1049l$ ").as_bytes());
+            assert_eq!(vt.render().lines().next(), Some("abc$"), "{inside:?}");
+        }
+    }
+
+    #[test]
+    fn decsc_still_works_around_the_alt_screen() {
+        let mut vt = Vt::new(10, 4);
+        vt.process(b"\x1b[2;3H\x1b7\x1b[?1049h\x1b[?1049l\x1b[H\x1b8");
+        assert_eq!(vt.cursor(), (1, 2));
+    }
+
+    #[test]
+    fn a_reset_under_the_alt_screen_counts_the_history() {
+        let mut vt = Vt::new(4, 2);
+        vt.process(b"a\r\nb\r\nc\x1b[?1049h\x1bc");
+        assert_eq!(vt.dropped(), 1);
     }
 
     #[test]
