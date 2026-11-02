@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// A terminal colour: the slot's default, one of the 256 indexed colours, or
 /// a 24-bit RGB triple. Resolving a [`Color::Indexed`]/[`Color::Default`] to
 /// actual pixels is the renderer's job (it owns the palette/theme).
@@ -71,7 +73,7 @@ pub struct Cell {
     /// `Color::Default` means "same as `fg`".
     pub underline_color: Color,
     /// OSC 8 hyperlink URI active for this cell, if any.
-    pub hyperlink: Option<Box<str>>,
+    pub hyperlink: Option<Arc<str>>,
     pub attrs: Attrs,
 }
 

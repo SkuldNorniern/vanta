@@ -5,7 +5,7 @@ use std::mem;
 use std::ops::{Deref, DerefMut};
 
 use super::grid::trim_end;
-use super::{Cell, CellKind};
+use super::{Cell, CellKind, Packed};
 
 /// One grid line. `wrapped` says the text ran on into the next row because
 /// it hit the edge, so a resize can join them back up and break them again.
@@ -39,7 +39,7 @@ impl DerefMut for Row {
 }
 
 pub(crate) struct Reflowed {
-    pub scrollback: VecDeque<Row>,
+    pub scrollback: VecDeque<Packed>,
     pub screen: Vec<Row>,
     /// `(col, row)` on the new screen.
     pub cursor: (usize, usize),
@@ -50,7 +50,7 @@ pub(crate) struct Reflowed {
 /// Scrollback and screen rewrapped to `cols` x `rows`. The screen keeps its
 /// top line where it can; the cursor's line always stays on it.
 pub(crate) fn reflow(
-    scrollback: VecDeque<Row>,
+    scrollback: VecDeque<Packed>,
     screen: Vec<Row>,
     (cx, cy): (usize, usize),
     cols: usize,
@@ -59,21 +59,24 @@ pub(crate) fn reflow(
 ) -> Reflowed {
     let top_row = scrollback.len();
     let cursor_row = top_row + cy;
-    let all: Vec<Row> = scrollback.into_iter().chain(screen).collect();
+    let total = top_row + screen.len();
     // blank rows under both the text and the cursor carry nothing
-    let last = all
+    let last = screen
         .iter()
         .rposition(|r| trim_end(r) > 0)
-        .map_or(0, |i| i + 1)
+        .map_or(0, |i| top_row + i + 1)
         .max(cursor_row + 1)
-        .min(all.len());
+        .min(total);
+    // one row unpacked at a time: a resize never holds the whole history
+    // as cells
+    let all = scrollback.into_iter().map(|r| r.row()).chain(screen);
 
-    let mut out: Vec<Row> = Vec::new();
+    let mut out: Vec<Packed> = Vec::with_capacity(total);
     let mut cursor = (0, 0);
     let mut top = 0;
     let mut line: Vec<Cell> = Vec::new();
     let mut marks = [None, None];
-    for (i, row) in all.into_iter().take(last).enumerate() {
+    for (i, row) in all.take(last).enumerate() {
         if i == cursor_row {
             marks[0] = Some(line.len() + cx);
         }
@@ -93,7 +96,7 @@ pub(crate) fn reflow(
             if let Some((r, _)) = found[1] {
                 top = out.len() + r;
             }
-            out.extend(pieces);
+            out.extend(pieces.iter().map(Packed::new));
         }
     }
 
@@ -102,10 +105,9 @@ pub(crate) fn reflow(
         start = cursor.0 + 1 - rows;
     }
     start = start.min(cursor.0);
-    let mut screen = out.split_off(start);
-    screen.truncate(rows);
+    let mut screen: Vec<Row> = out.drain(start..).take(rows).map(|r| r.row()).collect();
     screen.resize_with(rows, || Row::blank(cols));
-    let mut scrollback: VecDeque<Row> = out.into();
+    let mut scrollback: VecDeque<Packed> = out.into();
     let dropped = scrollback.len().saturating_sub(cap);
     scrollback.drain(..dropped);
     Reflowed {

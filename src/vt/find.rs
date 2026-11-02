@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::{CellKind, Vt};
+use super::{Cell, CellKind, Vt};
 
 /// Matches kept per search, the newest ones: a one-letter search in a full
 /// scrollback still finds what is near the prompt.
@@ -36,9 +36,19 @@ impl Vt {
         // one logical line at a time, so a match can cross a wrap
         let mut text: Vec<char> = Vec::new();
         let mut at: Vec<(usize, usize)> = Vec::new();
-        let rows = self.scrollback.iter().chain(&self.screen).enumerate();
-        for (line, row) in rows {
-            for (col, cell) in row.iter().enumerate() {
+        let mut unpacked = Vec::new();
+        for line in 0..self.line_count() {
+            let (cells, wrapped): (&[Cell], bool) = match self.scrollback.get(line) {
+                Some(row) => {
+                    row.unpack_into(&mut unpacked);
+                    (&unpacked, row.wrapped())
+                }
+                None => {
+                    let row = &self.screen[line - self.scrollback.len()];
+                    (row, row.wrapped)
+                }
+            };
+            for (col, cell) in cells.iter().enumerate() {
                 match &cell.kind {
                     CellKind::Char(c) => {
                         text.push(fold(*c));
@@ -57,7 +67,7 @@ impl Vt {
                     CellKind::Continuation => {}
                 }
             }
-            if row.wrapped {
+            if wrapped {
                 continue;
             }
             let mut i = 0;

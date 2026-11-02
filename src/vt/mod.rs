@@ -18,6 +18,9 @@ mod grid;
 mod osc;
 pub use osc::{Event, Palette, Rgb};
 
+mod pack;
+use pack::Packed;
+
 mod reflow;
 use reflow::Row;
 
@@ -27,6 +30,7 @@ pub use find::Found;
 use std::collections::VecDeque;
 use std::mem;
 use std::str;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_SCROLLBACK: usize = 5000;
@@ -107,7 +111,7 @@ struct Pen {
     fg: Color,
     bg: Color,
     underline_color: Color,
-    hyperlink: Option<Box<str>>,
+    hyperlink: Option<Arc<str>>,
     attrs: Attrs,
 }
 
@@ -180,7 +184,7 @@ pub struct Vt {
     cols: usize,
     rows: usize,
     screen: Vec<Row>, // rows x cols
-    scrollback: VecDeque<Row>,
+    scrollback: VecDeque<Packed>,
     cx: usize,
     cy: usize,
     pen: Pen,
@@ -240,7 +244,7 @@ pub struct Vt {
     /// The alternate screen cell buffer (swapped with `screen` on entry/exit).
     alt_cells: Vec<Row>,
     /// Normal-screen scrollback saved while the alternate screen is active.
-    saved_scrollback: VecDeque<Row>,
+    saved_scrollback: VecDeque<Packed>,
 
     // ── Save/restore cursor (ESC 7/8, DECSC/DECRC, also DECSET 1049) ──────
     saved_cx: usize,
@@ -330,7 +334,7 @@ impl Vt {
             scroll_top: 0,
             scroll_bottom: rows - 1,
             alt_active: false,
-            alt_cells: vec![Row::blank(cols); rows],
+            alt_cells: Vec::new(),
             saved_scrollback: VecDeque::new(),
             saved_cx: 0,
             saved_cy: 0,
@@ -1198,9 +1202,7 @@ impl Vt {
         if save_cursor {
             self.decsc();
         }
-        for row in &mut self.alt_cells {
-            *row = Row::blank(self.cols);
-        }
+        self.alt_cells = vec![Row::blank(self.cols); self.rows];
         mem::swap(&mut self.screen, &mut self.alt_cells);
         mem::swap(&mut self.scrollback, &mut self.saved_scrollback);
         self.scrollback.clear();
@@ -1219,6 +1221,7 @@ impl Vt {
         mem::swap(&mut self.screen, &mut self.alt_cells);
         mem::swap(&mut self.scrollback, &mut self.saved_scrollback);
         self.saved_scrollback.clear();
+        self.alt_cells = Vec::new();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.origin_mode = false;

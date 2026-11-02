@@ -1,11 +1,12 @@
 //! Grid manipulation, character placement, and rendering — a second `impl Vt`
 //! block, split out so the parsing dispatch in `mod.rs` stays readable.
 
+use std::collections::VecDeque;
 use std::mem;
 
 use super::reflow::{self, Row};
 use super::width;
-use super::{Cell, CellKind, Color, MAX_SCROLLBACK, Vt};
+use super::{Cell, CellKind, Color, MAX_SCROLLBACK, Packed, Vt};
 
 /// `U+1F1E6..=U+1F1FF` — a single regional indicator letter; two in a row
 /// form one flag glyph (handled in [`Vt::put`]).
@@ -215,7 +216,7 @@ impl Vt {
                 }
                 if mode == 3 {
                     self.dropped += self.scrollback.len() as u64;
-                    self.scrollback.clear();
+                    self.scrollback = VecDeque::new();
                 }
             }
         }
@@ -410,16 +411,18 @@ impl Vt {
     /// Scroll the scroll region up by one line. The top line is pushed to
     /// scrollback only when on the normal screen and the region starts at row 0.
     pub(super) fn scroll_up(&mut self) {
-        let top = self.screen.remove(self.scroll_top);
+        let mut top = self.screen.remove(self.scroll_top);
         if !self.alt_active && self.scroll_top == 0 {
-            self.scrollback.push_back(top);
+            self.scrollback.push_back(Packed::new(&top));
             if self.scrollback.len() > MAX_SCROLLBACK {
                 self.scrollback.pop_front();
                 self.dropped += 1;
             }
         }
-        self.screen
-            .insert(self.scroll_bottom, Row::blank(self.cols));
+        // the row that left comes back in as the new blank one
+        top.cells.fill(Cell::blank());
+        top.wrapped = false;
+        self.screen.insert(self.scroll_bottom, top);
         self.unwrap_row(self.scroll_top.checked_sub(1));
     }
 
@@ -480,7 +483,6 @@ impl Vt {
             self.scrollback = r.scrollback;
             self.screen = r.screen;
             (self.cx, self.cy) = r.cursor;
-            self.alt_cells = fit_screen(mem::take(&mut self.alt_cells), cols, rows);
             self.saved_cx = self.saved_cx.min(cols - 1);
             self.saved_cy = self.saved_cy.min(rows - 1);
         }
@@ -500,8 +502,10 @@ impl Vt {
     /// The full visible text: scrollback then the screen, trailing spaces trimmed.
     pub fn render(&self) -> String {
         let mut out = String::new();
+        let mut cells = Vec::new();
         for line in &self.scrollback {
-            out.push_str(&trim_row(line));
+            line.unpack_into(&mut cells);
+            out.push_str(&trim_row(&cells));
             out.push('\n');
         }
         for (i, row) in self.screen.iter().enumerate() {
@@ -530,7 +534,7 @@ impl Vt {
     /// Scrollback history only (no visible screen), one `Vec<Cell>` per line
     /// with trailing blank cells trimmed.
     pub fn scrollback_cells(&self) -> Vec<Vec<Cell>> {
-        self.scrollback.iter().map(|row| trim_cells(row)).collect()
+        self.window_of(0, self.scrollback.len())
     }
 
     /// Lines in scrollback plus screen.
@@ -544,22 +548,28 @@ impl Vt {
     /// For the same lines as [`Self::cells_window`], whether each runs on
     /// into the next because it reached the edge.
     pub fn wraps_window(&self, first: usize, count: usize) -> Vec<bool> {
-        self.scrollback
-            .iter()
-            .chain(&self.screen)
+        let back = self.scrollback.iter().map(Packed::wrapped);
+        back.chain(self.screen.iter().map(|row| row.wrapped))
             .skip(first)
             .take(count)
-            .map(|row| row.wrapped)
             .collect()
     }
 
     pub fn cells_window(&self, first: usize, count: usize) -> Vec<Vec<Cell>> {
-        self.scrollback
-            .iter()
-            .chain(&self.screen)
-            .skip(first)
-            .take(count)
-            .map(|row| trim_cells(row))
+        self.window_of(first, count)
+    }
+
+    fn window_of(&self, first: usize, count: usize) -> Vec<Vec<Cell>> {
+        let lines = self.line_count();
+        let mut cells = Vec::new();
+        (first.min(lines)..first.saturating_add(count).min(lines))
+            .map(|i| match self.scrollback.get(i) {
+                Some(row) => {
+                    row.unpack_into(&mut cells);
+                    trim_cells(&cells)
+                }
+                None => trim_cells(&self.screen[i - self.scrollback.len()]),
+            })
             .collect()
     }
 }
