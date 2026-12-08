@@ -312,6 +312,9 @@ pub struct Vt {
     modify_other: u8,
     /// east asian ambiguous chars take two cells.
     ambiguous_wide: bool,
+    /// mode 2027: joined emoji, flags and jamo make one cell. on unless an
+    /// app turns it off.
+    graphemes: bool,
 
     /// Lines dropped off the top of scrollback, ever: at the cap, or cleared
     /// by `CSI 3 J`. A view scrolled back subtracts the growth to stay on
@@ -385,6 +388,7 @@ impl Vt {
             kitty_alt: Vec::new(),
             modify_other: 0,
             ambiguous_wide: false,
+            graphemes: true,
             dropped: 0,
         }
     }
@@ -1269,6 +1273,7 @@ impl Vt {
             1015 => self.mouse_protocol == MouseProtocol::Urxvt,
             2004 => self.bracketed_paste,
             2026 => self.sync_since.is_some(),
+            2027 => self.graphemes,
             _ => return 0,
         };
         if on { 1 } else { 2 }
@@ -1304,6 +1309,7 @@ impl Vt {
             2026 => {
                 self.sync_since.get_or_insert_with(Instant::now);
             }
+            2027 => self.graphemes = true,
             _ => {}
         }
     }
@@ -1342,6 +1348,10 @@ impl Vt {
             1005 | 1006 | 1015 => self.mouse_protocol = MouseProtocol::X10,
             2004 => self.bracketed_paste = false,
             2026 => self.sync_since = None,
+            2027 => {
+                self.break_clustering();
+                self.graphemes = false;
+            }
             _ => {}
         }
     }
@@ -1527,6 +1537,20 @@ mod tests {
             CellKind::Cluster(s) => s,
             _ => panic!("expected a cluster cell"),
         }
+    }
+
+    #[test]
+    fn mode_2027_reports_and_turns_clustering_off() {
+        let mut vt = Vt::new(20, 2);
+        vt.process(b"\x1b[?2027$p");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[?2027;1$y"[..]));
+        vt.process(b"\x1b[?2027l");
+        // each char by its own wcwidth: a flag is two cells of one, a
+        // heart with VS16 stays one, a skin tone is a glyph of its own
+        vt.process("\u{1f1f0}\u{1f1f7}|\u{2764}\u{fe0f}|\u{1f44d}\u{1f3fd}|".as_bytes());
+        assert_eq!(vt.cx, 3 + 2 + 5);
+        vt.process(b"\x1b[?2027$p");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[?2027;2$y"[..]));
     }
 
     #[test]

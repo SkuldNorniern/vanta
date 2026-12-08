@@ -243,6 +243,20 @@ impl Vt {
     /// previous cell's cluster, ZWJ runs and regional-indicator pairs merge
     /// into one cell, and width-2 glyphs occupy a leading + continuation cell.
     pub(super) fn put(&mut self, ch: char) {
+        if !self.graphemes {
+            // mode 2027 off: every char by its own width, marks ride along
+            let w = self.width_of(ch);
+            if w > 0 {
+                self.write_plain(ch, w);
+            } else if self.cx > 0 {
+                let mut col = self.cx.min(self.cols) - 1;
+                if matches!(self.screen[self.cy][col].kind, CellKind::Continuation) && col > 0 {
+                    col -= 1;
+                }
+                self.merge_into_cluster(self.cy, col, ch);
+            }
+            return;
+        }
         if let Some((row, col)) = self.pending_zwj.take() {
             if row == self.cy {
                 self.merge_into_cluster(row, col, ch);
