@@ -1366,6 +1366,38 @@ mod tests {
         }
     }
 
+    /// each cluster's advance as tmux 3.4 counts it, so an app drawing
+    /// through tmux puts the next glyph where we do.
+    #[test]
+    fn clusters_advance_like_tmux() {
+        let cases = [
+            ("a", 1),
+            ("\u{2764}\u{fe0f}", 2),
+            ("\u{2764}", 1),
+            ("\u{2600}\u{fe0f}", 2),
+            ("\u{1f600}", 2),
+            ("\u{1f44d}\u{1f3fd}", 2),
+            ("\u{1f1f0}\u{1f1f7}", 2),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+            ("\u{1100}\u{1161}\u{11a8}", 2),
+            ("\u{1100}\u{1161}", 2),
+            ("\u{ac01}", 2),
+            ("\u{e9}", 1),
+            ("e\u{301}", 1),
+            ("\u{26a1}", 2),
+            ("\u{2714}", 1),
+            ("\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", 2),
+            ("#\u{fe0f}\u{20e3}", 2),
+            ("x\u{fe0e}", 1),
+            ("\u{263a}\u{fe0f}", 2),
+        ];
+        for (text, width) in cases {
+            let mut vt = Vt::new(20, 2);
+            vt.process(format!("{text}|").as_bytes());
+            assert_eq!(vt.cx, width + 1, "{text:?}");
+        }
+    }
+
     #[test]
     fn nothing_an_app_saves_moves_the_prompt() {
         for inside in ["\x1b[5;5H\x1b7", "\x1b[!p"] {

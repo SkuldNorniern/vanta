@@ -272,8 +272,8 @@ impl Vt {
             if let Some((row, col)) = self.pending_regional.take() {
                 if row == self.cy && col + 1 == self.cx {
                     self.merge_into_cluster(row, col, ch);
+                    // the pair is one wide cell; the cursor is past it already
                     self.ensure_cluster_width(row, col, 2);
-                    self.cx = (self.cx + 1).min(self.cols);
                     return;
                 }
             }
