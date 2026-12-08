@@ -259,6 +259,40 @@ fn resolve_program(program: &Path) -> PathBuf {
     program.to_path_buf()
 }
 
+/// `-zsh` for `/bin/zsh`: a leading dash in `argv[0]` makes any shell a
+/// login shell, the way `login` and the mac terminal start one. an app
+/// started from the finder or a launcher has a bare `PATH`, and only a
+/// login shell reads the profile that fills it in.
+fn login_argv0(shell: &Path) -> Option<CString> {
+    let name = shell.file_name()?.as_bytes();
+    let mut dashed = Vec::with_capacity(name.len() + 1);
+    dashed.push(b'-');
+    dashed.extend_from_slice(name);
+    CString::new(dashed).ok()
+}
+
+/// `LANG` for the shell when no locale is set, by the app or the host;
+/// without one, korean and other non-ascii text breaks in the shell.
+fn locale_fallback(
+    var: impl Fn(&str) -> Option<OsString>,
+    extra: &[(OsString, OsString)],
+) -> Option<(OsString, OsString)> {
+    const NAMES: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
+    let given = extra
+        .iter()
+        .any(|(k, v)| NAMES.iter().any(|n| k == n) && !v.is_empty());
+    let inherited = NAMES.iter().any(|n| var(n).is_some_and(|v| !v.is_empty()));
+    if given || inherited {
+        return None;
+    }
+    let utf8 = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    Some((OsString::from("LANG"), OsString::from(utf8)))
+}
+
 pub(super) fn spawn(config: &SpawnConfig) -> io::Result<Box<dyn Pty>> {
     let shell = config
         .program
@@ -275,7 +309,12 @@ pub(super) fn spawn(config: &SpawnConfig) -> io::Result<Box<dyn Pty>> {
         })
         .collect::<io::Result<_>>()?;
     let mut argv_strings = Vec::with_capacity(1 + arg_cs.len());
-    argv_strings.push(shell_c.clone());
+    // the default shell with nothing asked of it starts as a login shell
+    let argv0 = (config.program.is_none() && config.args.is_empty())
+        .then(|| login_argv0(&shell))
+        .flatten()
+        .unwrap_or_else(|| shell_c.clone());
+    argv_strings.push(argv0);
     argv_strings.extend(arg_cs);
     let argv = ptr_array(&argv_strings);
     let mut overrides: Vec<(OsString, OsString)> = vec![
@@ -285,6 +324,7 @@ pub(super) fn spawn(config: &SpawnConfig) -> io::Result<Box<dyn Pty>> {
             OsString::from(&config.colorterm),
         ),
     ];
+    overrides.extend(locale_fallback(|n| env::var_os(n), &config.env));
     overrides.extend(config.env.iter().cloned());
     let envp_strings = build_envp(overrides)?;
     let envp = ptr_array(&envp_strings);
@@ -512,8 +552,11 @@ fn decode_wait_status(status: c_int) -> ExitStatus {
 #[cfg(test)]
 mod tests {
     use super::decode_wait_status;
+    use super::{locale_fallback, login_argv0};
     use crate::pty::{ExitStatus, SpawnConfig, spawn};
+    use std::ffi::OsString;
     use std::io::Read;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -553,5 +596,35 @@ mod tests {
     #[test]
     fn decodes_signal_termination() {
         assert_eq!(decode_wait_status(9), ExitStatus::Signal(9));
+    }
+
+    #[test]
+    fn the_default_shell_runs_as_a_login_shell() {
+        let argv0 = login_argv0(Path::new("/bin/zsh")).expect("a name");
+        assert_eq!(argv0.as_bytes(), b"-zsh");
+        assert!(login_argv0(Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn a_locale_is_filled_in_only_when_none_is_set() {
+        let none = |_: &str| None;
+        let (key, value) = locale_fallback(none, &[]).expect("filled in");
+        assert_eq!(key, "LANG");
+        assert!(value.to_string_lossy().ends_with("UTF-8"));
+        let host = |n: &str| (n == "LC_CTYPE").then(|| OsString::from("ko_KR.UTF-8"));
+        assert!(
+            locale_fallback(host, &[]).is_none(),
+            "the host's locale wins"
+        );
+        let app = [(OsString::from("LC_ALL"), OsString::from("C"))];
+        assert!(
+            locale_fallback(none, &app).is_none(),
+            "the app's locale wins"
+        );
+        let empty = |n: &str| (n == "LANG").then(OsString::new);
+        assert!(
+            locale_fallback(empty, &[]).is_some(),
+            "an empty LANG is none"
+        );
     }
 }
