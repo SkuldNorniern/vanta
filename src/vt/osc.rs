@@ -7,6 +7,9 @@ use super::Vt;
 
 /// most prompt marks kept between two [`Vt::take_events`] calls.
 const MAX_MARKS: usize = 256;
+/// most notifications kept between two calls, and the longest text kept.
+const MAX_NOTES: usize = 8;
+const MAX_NOTE_TEXT: usize = 1024;
 
 /// Bytes an OSC 52 clipboard string may take; one copy of a big file from
 /// a remote vim still fits.
@@ -76,6 +79,10 @@ pub enum Event {
     /// or that a command ended. `line` counts every line ever printed, so
     /// it stays right as history drops off (subtract [`Vt::dropped`]).
     Prompt { mark: PromptMark, line: u64 },
+    /// OSC 9, OSC 777 `notify` or OSC 99: the app wants a desktop
+    /// notification, a long build that finished say. the host decides
+    /// whether to show it.
+    Notify { title: String, body: String },
 }
 
 /// the parts of a prompt OSC 133 marks.
@@ -114,6 +121,22 @@ impl Vt {
         self.cwd.as_deref()
     }
 
+    /// a notification with its text cut to a sane length; control chars
+    /// never reach the host's notifier.
+    fn notify(&mut self, title: String, body: &str) {
+        let clean = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_NOTE_TEXT)
+                .collect()
+        };
+        let (title, body) = (clean(&title), clean(body));
+        if title.is_empty() && body.is_empty() {
+            return;
+        }
+        self.push_event(Event::Notify { title, body });
+    }
+
     /// Bells, clipboard writes and prompt marks since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
         mem::take(&mut self.events)
@@ -136,6 +159,21 @@ impl Vt {
                         .events
                         .iter()
                         .position(|e| matches!(e, Event::Prompt { .. }))
+                {
+                    self.events.remove(i);
+                }
+            }
+            Event::Notify { .. } => {
+                // a flood keeps only the newest few
+                let notes = self
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Notify { .. }));
+                if notes.count() >= MAX_NOTES
+                    && let Some(i) = self
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, Event::Notify { .. }))
                 {
                     self.events.remove(i);
                 }
@@ -203,6 +241,32 @@ impl Vt {
                 self.set_current(palette);
             }
             "7" => self.cwd = cwd_of(rest),
+            // iterm2's `9;text`; conemu's `9;4;...` progress is not a note
+            "9" if !rest.is_empty() && !rest.starts_with("4;") => {
+                self.notify(String::new(), rest);
+            }
+            "777" => {
+                let mut parts = rest.splitn(3, ';');
+                if parts.next() == Some("notify") {
+                    let title = parts.next().unwrap_or_default().to_owned();
+                    self.notify(title, parts.next().unwrap_or_default());
+                }
+            }
+            // kitty's `99;meta;text`: only plain one-part notes, no queries
+            "99" => {
+                if let Some((meta, text)) = rest.split_once(';')
+                    && !meta.contains("p=?")
+                    && !text.is_empty()
+                {
+                    let body = meta.contains("p=body");
+                    let (title, body) = if body {
+                        (String::new(), text)
+                    } else {
+                        (text.to_owned(), "")
+                    };
+                    self.notify(title, body);
+                }
+            }
             "52" => {
                 // `52;targets;data`; no data, or `?` asking to read it back,
                 // does nothing
@@ -348,6 +412,50 @@ mod tests {
     use super::super::Vt;
     use super::*;
     use std::iter::repeat_n;
+
+    fn notes(vt: &mut Vt) -> Vec<(String, String)> {
+        vt.take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Notify { title, body } => Some((title, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notifications_in_each_apps_form() {
+        let mut vt = Vt::new(10, 2);
+        vt.process(b"\x1b]9;build done\x07");
+        vt.process(b"\x1b]777;notify;cargo;tests passed\x1b\\");
+        vt.process(b"\x1b]99;;hello\x07\x1b]99;p=body;the body\x07");
+        assert_eq!(
+            notes(&mut vt),
+            [
+                (String::new(), "build done".to_owned()),
+                ("cargo".to_owned(), "tests passed".to_owned()),
+                ("hello".to_owned(), String::new()),
+                (String::new(), "the body".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_queries_and_floods_never_become_notes() {
+        let mut vt = Vt::new(10, 2);
+        // conemu progress, a kitty query, an empty note, a bad 777
+        vt.process(b"\x1b]9;4;1;50\x07\x1b]99;p=?;x\x07\x1b]9;\x07\x1b]777;oops;x\x07");
+        assert!(notes(&mut vt).is_empty());
+        // control chars stripped, a flood cut to the newest few
+        vt.process(b"\x1b]9;a\x08b\x07");
+        assert_eq!(notes(&mut vt), [(String::new(), "ab".to_owned())]);
+        for i in 0..100 {
+            vt.process(format!("\x1b]9;n{i}\x07").as_bytes());
+        }
+        let kept = notes(&mut vt);
+        assert_eq!(kept.len(), MAX_NOTES);
+        assert_eq!(kept.last().map(|n| n.1.as_str()), Some("n99"));
+    }
 
     #[test]
     fn prompt_marks_carry_their_line() {
