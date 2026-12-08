@@ -10,6 +10,8 @@
 
 pub mod keys;
 pub mod pty;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod serial;
 pub mod vt;
 
 use std::io::{self, Read};
