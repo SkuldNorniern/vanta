@@ -8,6 +8,7 @@
 //! The PTY backend lives behind [`pty::Pty`]: direct ConPTY (Windows) /
 //! forkpty (Unix) FFI, with no external dependencies.
 
+pub mod keys;
 pub mod pty;
 pub mod vt;
 
@@ -288,6 +289,22 @@ impl Terminal {
         } else {
             self.write_bytes(bytes)
         }
+    }
+
+    /// how keys go to the app right now.
+    pub fn key_modes(&self) -> keys::KeyModes {
+        self.vt.lock().map(|v| v.key_modes()).unwrap_or_default()
+    }
+
+    /// sends `event` the way the app asked for keys: legacy, modifyOtherKeys
+    /// or kitty. false when the key sends nothing.
+    pub fn send_key(&self, event: &keys::KeyEvent) -> io::Result<bool> {
+        let bytes = keys::encode(event, self.key_modes());
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.write_bytes(&bytes)?;
+        Ok(true)
     }
 
     /// Paste UTF-8 text into the terminal. See [`Terminal::paste_bytes`] for

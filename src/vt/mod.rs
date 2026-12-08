@@ -33,6 +33,8 @@ use std::str;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::keys::{KITTY_FLAGS, KeyModes};
+
 const MAX_SCROLLBACK: usize = 5000;
 const TAB: usize = 8;
 /// CSI params kept; a hostile stream can't grow the list past this.
@@ -46,6 +48,8 @@ const MAX_OSC: usize = 4096;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 /// Titles `CSI 22 t` keeps on its stack.
 const MAX_TITLES: usize = 16;
+/// deepest kitty keyboard flag stack.
+const MAX_KITTY_STACK: usize = 16;
 
 /// What a G0 / G1 slot maps bytes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -292,6 +296,12 @@ pub struct Vt {
     bracketed_paste: bool,
     /// When mode 2026 began a synchronized update, while one is open.
     sync_since: Option<Instant>,
+    /// kitty keyboard flags pushed by apps, the main screen's and the alt
+    /// screen's; the top is in force.
+    kitty_main: Vec<u8>,
+    kitty_alt: Vec<u8>,
+    /// xterm modifyOtherKeys level.
+    modify_other: u8,
 
     /// Lines dropped off the top of scrollback, ever: at the cap, or cleared
     /// by `CSI 3 J`. A view scrolled back subtracts the growth to stay on
@@ -359,6 +369,9 @@ impl Vt {
             mouse_protocol: MouseProtocol::X10,
             bracketed_paste: false,
             sync_since: None,
+            kitty_main: Vec::new(),
+            kitty_alt: Vec::new(),
+            modify_other: 0,
             dropped: 0,
         }
     }
@@ -456,6 +469,67 @@ impl Vt {
     /// Mouse coordinate protocol requested by the child.
     pub fn mouse_protocol(&self) -> MouseProtocol {
         self.mouse_protocol
+    }
+
+    /// how keys should be sent right now, for [`crate::keys::encode`].
+    pub fn key_modes(&self) -> KeyModes {
+        KeyModes {
+            app_cursor: self.application_cursor_keys,
+            kitty: self.kitty_flags(),
+            modify_other: self.modify_other,
+        }
+    }
+
+    fn kitty_stack(&mut self) -> &mut Vec<u8> {
+        if self.alt_active {
+            &mut self.kitty_alt
+        } else {
+            &mut self.kitty_main
+        }
+    }
+
+    fn kitty_flags(&self) -> u8 {
+        let stack = if self.alt_active {
+            &self.kitty_alt
+        } else {
+            &self.kitty_main
+        };
+        stack.last().copied().unwrap_or(0)
+    }
+
+    /// `CSI > f u`, `CSI < n u`, `CSI = f ; m u`.
+    fn kitty_keys(&mut self, marker: char) {
+        let flags = (self.param(0, 0) & u32::from(KITTY_FLAGS)) as u8;
+        match marker {
+            '>' => {
+                let stack = self.kitty_stack();
+                // a bounded stack: the oldest goes
+                if stack.len() >= MAX_KITTY_STACK {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+            }
+            '<' => {
+                let n = self.param(0, 1) as usize;
+                let stack = self.kitty_stack();
+                let keep = stack.len().saturating_sub(n);
+                stack.truncate(keep);
+            }
+            _ => {
+                let mode = self.param(1, 1);
+                let now = self.kitty_flags();
+                let next = match mode {
+                    2 => now | flags,
+                    3 => now & !flags,
+                    _ => flags,
+                };
+                let stack = self.kitty_stack();
+                match stack.last_mut() {
+                    Some(top) => *top = next,
+                    None => stack.push(next),
+                }
+            }
+        }
     }
 
     /// Decode `buf` as UTF-8, feeding complete scalars to [`Self::feed_char`].
@@ -881,6 +955,18 @@ impl Vt {
                 self.reply(&format!("\x1bP>|vanta {version}\x1b\\"));
                 return;
             }
+            (Some(m @ ('>' | '<' | '=')), None, 'u') => return self.kitty_keys(m),
+            // XTMODKEYS: only modifyOtherKeys (resource 4) changes anything
+            (Some('>'), None, 'm') => {
+                match self.params.first() {
+                    None => self.modify_other = 0,
+                    Some(4) => {
+                        self.modify_other = self.params.get(1).map_or(0, |&v| v.min(2) as u8)
+                    }
+                    Some(_) => {}
+                }
+                return;
+            }
             (None, Some('!'), 'p') => return self.soft_reset(),
             (None, Some(' '), 'q') => {}
             // everything else with a marker or an intermediate: the kitty
@@ -1072,6 +1158,15 @@ impl Vt {
             'n' if self.param(0, 0) == 6 => {
                 let (row, col) = self.report_position();
                 self.reply(&format!("\x1b[?{row};{col}R"));
+            }
+            'u' => {
+                let flags = self.kitty_flags();
+                self.reply(&format!("\x1b[?{flags}u"));
+            }
+            // XTQMODKEYS for modifyOtherKeys
+            'm' if self.param(0, 0) == 4 => {
+                let level = self.modify_other;
+                self.reply(&format!("\x1b[>4;{level}m"));
             }
             _ => {}
         }
@@ -1364,6 +1459,47 @@ mod tests {
             CellKind::Cluster(s) => s,
             _ => panic!("expected a cluster cell"),
         }
+    }
+
+    #[test]
+    fn kitty_flags_push_pop_set_and_query() {
+        let mut vt = Vt::new(10, 3);
+        vt.process(b"\x1b[?u");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[?0u"[..]));
+        vt.process(b"\x1b[>1u\x1b[>3u");
+        assert_eq!(vt.key_modes().kitty, 3);
+        vt.process(b"\x1b[=8;2u");
+        assert_eq!(vt.key_modes().kitty, 11);
+        vt.process(b"\x1b[=1;3u");
+        assert_eq!(vt.key_modes().kitty, 10);
+        vt.process(b"\x1b[<u");
+        assert_eq!(vt.key_modes().kitty, 1);
+        // the alt screen keeps a stack of its own
+        vt.process(b"\x1b[?1049h");
+        assert_eq!(vt.key_modes().kitty, 0);
+        vt.process(b"\x1b[>31u\x1b[?u");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[?31u"[..]));
+        vt.process(b"\x1b[?1049l");
+        assert_eq!(vt.key_modes().kitty, 1);
+        vt.process(b"\x1b[<99u");
+        assert_eq!(vt.key_modes().kitty, 0);
+        for _ in 0..100 {
+            vt.process(b"\x1b[>1u");
+        }
+        assert!(vt.kitty_main.len() <= 16);
+    }
+
+    #[test]
+    fn modify_other_keys_set_and_query() {
+        let mut vt = Vt::new(10, 3);
+        vt.process(b"\x1b[>4;2m");
+        assert_eq!(vt.key_modes().modify_other, 2);
+        vt.process(b"\x1b[?4m");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[>4;2m"[..]));
+        vt.process(b"\x1b[>4m");
+        assert_eq!(vt.key_modes().modify_other, 0);
+        vt.process(b"\x1b[>4;1m\x1b[>m");
+        assert_eq!(vt.key_modes().modify_other, 0);
     }
 
     /// each cluster's advance as tmux 3.4 counts it, so an app drawing
