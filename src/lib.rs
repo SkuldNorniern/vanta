@@ -21,7 +21,8 @@ use std::time::Instant;
 
 use vt::Vt;
 pub use vt::{
-    Cell, CellKind, Color, CursorStyle, Event, Found, MouseProtocol, MouseTracking, Palette, Rgb,
+    Cell, CellKind, Color, CursorStyle, Event, Found, MouseProtocol, MouseTracking, Palette,
+    PromptMark, Rgb,
 };
 
 pub use pty::SpawnConfig;

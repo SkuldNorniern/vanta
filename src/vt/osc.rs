@@ -5,6 +5,9 @@ use std::mem;
 
 use super::Vt;
 
+/// most prompt marks kept between two [`Vt::take_events`] calls.
+const MAX_MARKS: usize = 256;
+
 /// Bytes an OSC 52 clipboard string may take; one copy of a big file from
 /// a remote vim still fits.
 pub(super) const MAX_CLIPBOARD_OSC: usize = 1 << 20;
@@ -69,6 +72,23 @@ pub enum Event {
     /// OSC 52: put this text on the clipboard. Reading the clipboard back
     /// is never offered, so a remote host can't take what was copied.
     Clipboard(String),
+    /// OSC 133: a shell marked where its prompt, command or output starts,
+    /// or that a command ended. `line` counts every line ever printed, so
+    /// it stays right as history drops off (subtract [`Vt::dropped`]).
+    Prompt { mark: PromptMark, line: u64 },
+}
+
+/// the parts of a prompt OSC 133 marks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptMark {
+    /// `A`: the prompt starts.
+    Prompt,
+    /// `B`: the prompt ends, the typed command starts.
+    Command,
+    /// `C`: the command runs, its output starts.
+    Output,
+    /// `D`: the command ended, with its exit code when told.
+    Done(Option<i32>),
 }
 
 impl Vt {
@@ -94,18 +114,32 @@ impl Vt {
         self.cwd.as_deref()
     }
 
-    /// Bells and clipboard writes since the last call.
+    /// Bells, clipboard writes and prompt marks since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
         mem::take(&mut self.events)
     }
 
-    /// Queues `event`. One bell stands for many, and only the newest
-    /// clipboard text counts, so the queue stays short and a flood of bells
-    /// never crowds out a copy.
+    /// Queues `event`. One bell stands for many, only the newest clipboard
+    /// text counts and old prompt marks give way, so the queue stays short
+    /// and a flood of one kind never crowds out another.
     pub(super) fn push_event(&mut self, event: Event) {
         match &event {
             Event::Bell if self.events.contains(&Event::Bell) => return,
-            Event::Clipboard(_) => self.events.retain(|e| *e == Event::Bell),
+            Event::Clipboard(_) => self.events.retain(|e| !matches!(e, Event::Clipboard(_))),
+            Event::Prompt { .. } => {
+                let marks = self
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Prompt { .. }));
+                if marks.count() >= MAX_MARKS
+                    && let Some(i) = self
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, Event::Prompt { .. }))
+                {
+                    self.events.remove(i);
+                }
+            }
             Event::Bell => {}
         }
         self.events.push(event);
@@ -180,6 +214,18 @@ impl Vt {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     self.push_event(Event::Clipboard(text));
                 }
+            }
+            "133" if !self.alt_active => {
+                let mut parts = rest.split(';');
+                let mark = match parts.next() {
+                    Some("A") => PromptMark::Prompt,
+                    Some("B") => PromptMark::Command,
+                    Some("C") => PromptMark::Output,
+                    Some("D") => PromptMark::Done(parts.next().and_then(|c| c.parse().ok())),
+                    _ => return,
+                };
+                let line = self.dropped + (self.scrollback.len() + self.cy) as u64;
+                self.push_event(Event::Prompt { mark, line });
             }
             _ => {}
         }
@@ -302,6 +348,36 @@ mod tests {
     use super::super::Vt;
     use super::*;
     use std::iter::repeat_n;
+
+    #[test]
+    fn prompt_marks_carry_their_line() {
+        let mut vt = Vt::new(10, 3);
+        vt.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\nb\r\nc\r\n\x1b]133;D;2\x07",
+        );
+        let marks: Vec<(PromptMark, u64)> = vt
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Prompt { mark, line } => Some((mark, line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                (PromptMark::Prompt, 0),
+                (PromptMark::Command, 0),
+                (PromptMark::Output, 1),
+                (PromptMark::Done(Some(2)), 4),
+            ]
+        );
+        // full screen apps don't mark the shell's history
+        vt.process(b"\x1b[?1049h\x1b]133;A\x07");
+        assert!(vt.take_events().is_empty());
+        vt.process(b"\x1b]133;Z\x07");
+        assert!(vt.take_events().is_empty());
+    }
 
     #[test]
     fn colour_queries_are_answered_in_kind() {

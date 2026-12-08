@@ -16,7 +16,7 @@ mod width;
 mod grid;
 
 mod osc;
-pub use osc::{Event, Palette, Rgb};
+pub use osc::{Event, Palette, PromptMark, Rgb};
 
 mod pack;
 use pack::Packed;
