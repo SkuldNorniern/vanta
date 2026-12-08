@@ -24,6 +24,7 @@ use pack::Packed;
 mod reflow;
 use reflow::Row;
 
+mod dcs;
 mod find;
 pub use find::Found;
 
@@ -169,11 +170,15 @@ enum State {
     Charset(usize),
     /// `ESC #` seen: `8` fills the screen with `E` (DECALN).
     Hash,
-    /// Inside a DCS, SOS, PM or APC string: ignored up to its terminator,
-    /// so payloads like sixel or XTGETTCAP never print as text.
+    /// Inside a SOS, PM or APC string: ignored up to its terminator.
     Str,
     /// Saw `ESC` inside such a string; `ESC \` ends it (ST).
     StrEsc,
+    /// Inside a DCS: kept up to a cap for the queries it may carry; a
+    /// picture never prints as text.
+    Dcs,
+    /// Saw `ESC` inside a DCS.
+    DcsEsc,
 }
 
 /// DA1: a VT220 with ANSI colour.
@@ -265,6 +270,9 @@ pub struct Vt {
 
     // ── OSC title ──────────────────────────────────────────────────────────
     osc_buf: String,
+    /// the dcs being read, and whether it ran past [`dcs::MAX_DCS`].
+    dcs_buf: String,
+    dcs_over: bool,
     title: Option<String>,
 
     // ── DEC cursor-visibility mode (DECTCEM, mode 25) ──────────────────────
@@ -357,6 +365,8 @@ impl Vt {
             has_saved_cursor: false,
             pending_response: Vec::new(),
             osc_buf: String::new(),
+            dcs_buf: String::new(),
+            dcs_over: false,
             title: None,
             cursor_visible: true,
             origin_mode: false,
@@ -633,6 +643,24 @@ impl Vt {
                     self.esc(ch);
                 }
             }
+            State::Dcs => match ch {
+                '\u{18}' | '\u{1a}' => {
+                    self.dcs_buf.clear();
+                    self.state = State::Ground;
+                }
+                '\u{1b}' => self.state = State::DcsEsc,
+                _ if self.dcs_buf.len() < dcs::MAX_DCS => self.dcs_buf.push(ch),
+                _ => self.dcs_over = true,
+            },
+            State::DcsEsc => {
+                self.state = State::Ground;
+                if ch == '\\' {
+                    self.finish_dcs();
+                } else {
+                    self.dcs_buf.clear();
+                    self.esc(ch);
+                }
+            }
         }
     }
 
@@ -669,8 +697,13 @@ impl Vt {
                 self.state = State::Osc;
                 true
             }
-            // DCS, SOS, PM, APC: strings to skip
-            0x90 | 0x98 | 0x9E | 0x9F => {
+            0x90 => {
+                self.break_clustering();
+                self.start_dcs();
+                true
+            }
+            // SOS, PM, APC: strings to skip
+            0x98 | 0x9E | 0x9F => {
                 self.break_clustering();
                 self.state = State::Str;
                 true
@@ -679,6 +712,9 @@ impl Vt {
             0x9C => {
                 if self.state == State::Osc {
                     self.finish_osc(false);
+                }
+                if self.state == State::Dcs {
+                    self.finish_dcs();
                 }
                 self.state = State::Ground;
                 true
@@ -728,6 +764,12 @@ impl Vt {
     fn break_clustering(&mut self) {
         self.pending_zwj = None;
         self.pending_regional = None;
+    }
+
+    fn start_dcs(&mut self) {
+        self.dcs_buf.clear();
+        self.dcs_over = false;
+        self.state = State::Dcs;
     }
 
     fn start_csi(&mut self) {
@@ -829,7 +871,8 @@ impl Vt {
                 self.pending_response.extend_from_slice(DA1);
                 self.state = State::Ground;
             }
-            'P' | 'X' | '^' | '_' => self.state = State::Str,
+            'P' => self.start_dcs(),
+            'X' | '^' | '_' => self.state = State::Str,
             '7' => {
                 self.decsc();
                 self.state = State::Ground;
