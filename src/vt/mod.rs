@@ -575,17 +575,13 @@ impl Vt {
         loop {
             match str::from_utf8(buf) {
                 Ok(s) => {
-                    for ch in s.chars() {
-                        self.feed_char(ch);
-                    }
+                    self.feed_str(s);
                     return;
                 }
                 Err(e) => {
                     let valid_up_to = e.valid_up_to();
                     if let Ok(s) = str::from_utf8(&buf[..valid_up_to]) {
-                        for ch in s.chars() {
-                            self.feed_char(ch);
-                        }
+                        self.feed_str(s);
                     }
                     match e.error_len() {
                         None => {
@@ -604,6 +600,37 @@ impl Vt {
                 }
             }
         }
+    }
+
+    /// printable ascii on the ground, with no cluster or charset in play,
+    /// goes straight to the grid: what `ground` and `put` would do for it,
+    /// minus the checks that can't apply.
+    fn feed_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if (0x20..0x7f).contains(&b) && self.ascii_direct() {
+                let ch = b as char;
+                self.last_printed = Some(ch);
+                self.write_plain(ch, 1);
+                i += 1;
+                continue;
+            }
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            self.feed_char(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    fn ascii_direct(&self) -> bool {
+        self.state == State::Ground
+            && self.pending_zwj.is_none()
+            && self.pending_regional.is_none()
+            && self.charsets[self.gl] == Charset::Ascii
+            && !self.insert_mode
     }
 
     fn feed_char(&mut self, ch: char) {
@@ -1536,6 +1563,26 @@ mod tests {
         match &cell.kind {
             CellKind::Cluster(s) => s,
             _ => panic!("expected a cluster cell"),
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_off_keep_every_kind_of_write_and_come_back_blank() {
+        let lines: [&[u8]; 5] = [
+            b"plain text",
+            b"\x1b[44m\x1b[5X\x1b[0m coloured erase",
+            "가나 wide".as_bytes(),
+            "e\u{301} \u{1f44d}\u{1f3fd} clusters".as_bytes(),
+            b"abc\x1b[1G\x1b[4hX\x1b[4l insert",
+        ];
+        for line in lines {
+            let mut vt = Vt::new(20, 3);
+            vt.process(line);
+            let written = vt.screen_cells()[0].clone();
+            vt.process(b"\r\n\r\n\r\n");
+            assert_eq!(vt.scrollback_cells()[0], written, "{line:?}");
+            // the row came back in at the bottom with nothing left on it
+            assert!(vt.screen_cells()[2].is_empty(), "{line:?}");
         }
     }
 
