@@ -316,6 +316,13 @@ impl Terminal {
         }
     }
 
+    /// east asian ambiguous chars two wide, see [`Vt::set_ambiguous_wide`].
+    pub fn set_ambiguous_wide(&self, on: bool) {
+        if let Ok(mut v) = self.vt.lock() {
+            v.set_ambiguous_wide(on);
+        }
+    }
+
     /// how keys go to the app right now.
     pub fn key_modes(&self) -> keys::KeyModes {
         self.vt.lock().map(|v| v.key_modes()).unwrap_or_default()

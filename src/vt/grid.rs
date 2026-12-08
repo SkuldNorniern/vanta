@@ -246,7 +246,7 @@ impl Vt {
         if let Some((row, col)) = self.pending_zwj.take() {
             if row == self.cy {
                 self.merge_into_cluster(row, col, ch);
-                self.ensure_cluster_width(row, col, width::char_width(ch).max(1));
+                self.ensure_cluster_width(row, col, self.width_of(ch).max(1));
                 if ch == '\u{200d}' {
                     self.pending_zwj = Some((row, col));
                 }
@@ -262,7 +262,7 @@ impl Vt {
             return;
         }
 
-        let w = width::char_width(ch);
+        let w = self.width_of(ch);
         if w == 0 {
             self.append_combining(ch);
             return;

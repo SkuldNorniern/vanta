@@ -310,6 +310,8 @@ pub struct Vt {
     kitty_alt: Vec<u8>,
     /// xterm modifyOtherKeys level.
     modify_other: u8,
+    /// east asian ambiguous chars take two cells.
+    ambiguous_wide: bool,
 
     /// Lines dropped off the top of scrollback, ever: at the cap, or cleared
     /// by `CSI 3 J`. A view scrolled back subtracts the growth to stay on
@@ -382,6 +384,7 @@ impl Vt {
             kitty_main: Vec::new(),
             kitty_alt: Vec::new(),
             modify_other: 0,
+            ambiguous_wide: false,
             dropped: 0,
         }
     }
@@ -479,6 +482,25 @@ impl Vt {
     /// Mouse coordinate protocol requested by the child.
     pub fn mouse_protocol(&self) -> MouseProtocol {
         self.mouse_protocol
+    }
+
+    /// ambiguous chars (`※ ① ○ ■ α`) two wide, for cjk fonts and apps that
+    /// count them so (a korean or japanese locale's `wcwidth`). text already
+    /// on screen keeps its cells.
+    pub fn set_ambiguous_wide(&mut self, on: bool) {
+        self.ambiguous_wide = on;
+    }
+
+    pub fn ambiguous_wide(&self) -> bool {
+        self.ambiguous_wide
+    }
+
+    fn width_of(&self, ch: char) -> u8 {
+        if self.ambiguous_wide {
+            width::char_width_cjk(ch)
+        } else {
+            width::char_width(ch)
+        }
     }
 
     /// how keys should be sent right now, for [`crate::keys::encode`].
@@ -904,12 +926,15 @@ impl Vt {
                 // the old scrollback is gone; line numbers keep counting on
                 let history = self.scrollback.len() + self.saved_scrollback.len();
                 let dropped = self.dropped + history as u64;
+                // the host's choice, not the app's
+                let ambiguous_wide = self.ambiguous_wide;
                 *self = Self::new(self.cols, self.rows);
                 self.set_palette(*base);
                 self.palette_version = version + 1;
                 self.events = events;
                 self.pending_response = replies;
                 self.dropped = dropped;
+                self.ambiguous_wide = ambiguous_wide;
             }
             _ => self.state = State::Ground,
         }
@@ -1502,6 +1527,18 @@ mod tests {
             CellKind::Cluster(s) => s,
             _ => panic!("expected a cluster cell"),
         }
+    }
+
+    #[test]
+    fn ambiguous_wide_takes_two_cells_and_survives_a_reset() {
+        let mut vt = Vt::new(10, 2);
+        vt.process("※|".as_bytes());
+        assert_eq!(vt.cx, 2);
+        vt.set_ambiguous_wide(true);
+        vt.process("\x1bc※|".as_bytes());
+        assert!(vt.ambiguous_wide());
+        assert_eq!(vt.cx, 3);
+        assert!(is_continuation(&vt.screen[0][1]));
     }
 
     #[test]
