@@ -312,6 +312,10 @@ pub struct Vt {
     modify_other: u8,
     /// east asian ambiguous chars take two cells.
     ambiguous_wide: bool,
+    /// mode 1007: on the alt screen the wheel scrolls as arrow keys.
+    alternate_scroll: bool,
+    /// one cell in pixels, from the host; `(0, 0)` until it says.
+    cell_pixels: (u32, u32),
     /// mode 2027: joined emoji, flags and jamo make one cell. on unless an
     /// app turns it off.
     graphemes: bool,
@@ -388,6 +392,8 @@ impl Vt {
             kitty_alt: Vec::new(),
             modify_other: 0,
             ambiguous_wide: false,
+            alternate_scroll: false,
+            cell_pixels: (0, 0),
             graphemes: true,
             dropped: 0,
         }
@@ -497,6 +503,18 @@ impl Vt {
 
     pub fn ambiguous_wide(&self) -> bool {
         self.ambiguous_wide
+    }
+
+    /// mode 1007 is on: a host should send the wheel as up and down keys
+    /// on the alt screen when the app doesn't take the mouse.
+    pub fn alternate_scroll(&self) -> bool {
+        self.alternate_scroll
+    }
+
+    /// one cell's size in pixels, so `CSI 14 t` and `CSI 16 t` can answer.
+    /// image tools ask to size their output.
+    pub fn set_cell_pixels(&mut self, width: u32, height: u32) {
+        self.cell_pixels = (width.min(4096), height.min(4096));
     }
 
     fn width_of(&self, ch: char) -> u8 {
@@ -959,6 +977,7 @@ impl Vt {
                 let dropped = self.dropped + history as u64;
                 // the host's choice, not the app's
                 let ambiguous_wide = self.ambiguous_wide;
+                let cell_pixels = self.cell_pixels;
                 *self = Self::new(self.cols, self.rows);
                 self.set_palette(*base);
                 self.palette_version = version + 1;
@@ -966,6 +985,7 @@ impl Vt {
                 self.pending_response = replies;
                 self.dropped = dropped;
                 self.ambiguous_wide = ambiguous_wide;
+                self.cell_pixels = cell_pixels;
             }
             _ => self.state = State::Ground,
         }
@@ -1224,6 +1244,16 @@ impl Vt {
                     let (rows, cols) = (self.rows, self.cols);
                     self.reply(&format!("\x1b[8;{rows};{cols}t"));
                 }
+                // text area and cell size in pixels, when the host told us
+                14 if self.cell_pixels != (0, 0) => {
+                    let (w, h) = self.cell_pixels;
+                    let (w, h) = (w * self.cols as u32, h * self.rows as u32);
+                    self.reply(&format!("\x1b[4;{h};{w}t"));
+                }
+                16 if self.cell_pixels != (0, 0) => {
+                    let (w, h) = self.cell_pixels;
+                    self.reply(&format!("\x1b[6;{h};{w}t"));
+                }
                 22 => {
                     if self.titles.len() == MAX_TITLES {
                         self.titles.remove(0);
@@ -1295,6 +1325,7 @@ impl Vt {
             1002 => self.mouse_tracking == MouseTracking::Drag,
             1003 => self.mouse_tracking == MouseTracking::Any,
             1004 => self.focus_tracking,
+            1007 => self.alternate_scroll,
             1005 => self.mouse_protocol == MouseProtocol::Utf8,
             1006 => self.mouse_protocol == MouseProtocol::Sgr,
             1015 => self.mouse_protocol == MouseProtocol::Urxvt,
@@ -1329,6 +1360,7 @@ impl Vt {
             1002 => self.mouse_tracking = MouseTracking::Drag,
             1003 => self.mouse_tracking = MouseTracking::Any,
             1004 => self.focus_tracking = true,
+            1007 => self.alternate_scroll = true,
             1005 => self.mouse_protocol = MouseProtocol::Utf8,
             1006 => self.mouse_protocol = MouseProtocol::Sgr,
             1015 => self.mouse_protocol = MouseProtocol::Urxvt,
@@ -1372,6 +1404,7 @@ impl Vt {
                 }
             }
             1004 => self.focus_tracking = false,
+            1007 => self.alternate_scroll = false,
             1005 | 1006 | 1015 => self.mouse_protocol = MouseProtocol::X10,
             2004 => self.bracketed_paste = false,
             2026 => self.sync_since = None,
@@ -1584,6 +1617,37 @@ mod tests {
             // the row came back in at the bottom with nothing left on it
             assert!(vt.screen_cells()[2].is_empty(), "{line:?}");
         }
+    }
+
+    #[test]
+    fn pixel_sizes_answer_once_the_host_tells_them() {
+        let mut vt = Vt::new(80, 24);
+        vt.process(b"\x1b[14t\x1b[16t");
+        assert!(vt.take_response().is_none(), "no made up sizes");
+        vt.set_cell_pixels(9, 18);
+        vt.process(b"\x1b[14t\x1b[16t\x1b[18t");
+        assert_eq!(
+            vt.take_response().as_deref(),
+            Some(&b"\x1b[4;432;720t\x1b[6;18;9t\x1b[8;24;80t"[..])
+        );
+        vt.process(b"\x1bc\x1b[16t");
+        assert_eq!(
+            vt.take_response().as_deref(),
+            Some(&b"\x1b[6;18;9t"[..]),
+            "kept through a reset"
+        );
+    }
+
+    #[test]
+    fn alternate_scroll_follows_mode_1007() {
+        let mut vt = Vt::new(10, 2);
+        assert!(!vt.alternate_scroll());
+        vt.process(b"\x1b[?1007h");
+        assert!(vt.alternate_scroll());
+        vt.process(b"\x1b[?1007$p");
+        assert_eq!(vt.take_response().as_deref(), Some(&b"\x1b[?1007;1$y"[..]));
+        vt.process(b"\x1b[?1007l");
+        assert!(!vt.alternate_scroll());
     }
 
     #[test]

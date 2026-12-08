@@ -323,6 +323,19 @@ impl Terminal {
         }
     }
 
+    /// one cell in pixels, for apps that ask the text area's size.
+    pub fn set_cell_pixels(&self, width: u32, height: u32) {
+        if let Ok(mut v) = self.vt.lock() {
+            v.set_cell_pixels(width, height);
+        }
+    }
+
+    /// mode 1007: the wheel should go to the app as up and down keys on the
+    /// alt screen.
+    pub fn alternate_scroll(&self) -> bool {
+        self.vt.lock().is_ok_and(|v| v.alternate_scroll())
+    }
+
     /// how keys go to the app right now.
     pub fn key_modes(&self) -> keys::KeyModes {
         self.vt.lock().map(|v| v.key_modes()).unwrap_or_default()
