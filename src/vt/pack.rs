@@ -58,7 +58,12 @@ impl Packed {
     pub(crate) fn new(row: &Row) -> Self {
         let cells = &row.cells;
         let blank = Cell::blank();
-        let end = cells.iter().rposition(|c| *c != blank).map_or(0, |i| i + 1);
+        // past `used` every cell is blank already
+        let end = row
+            .used_cells()
+            .iter()
+            .rposition(|c| *c != blank)
+            .map_or(0, |i| i + 1);
         let mut text = String::new();
         let mut runs: Vec<Run> = Vec::new();
         let mut links: Vec<Arc<str>> = Vec::new();
@@ -183,10 +188,7 @@ impl Packed {
     pub(crate) fn row(&self) -> Row {
         let mut cells = Vec::new();
         self.unpack_into(&mut cells);
-        Row {
-            cells,
-            wrapped: self.wrapped,
-        }
+        Row::new(cells, self.wrapped)
     }
 }
 
@@ -208,7 +210,7 @@ mod tests {
     }
 
     fn round_trip(cells: Vec<Cell>, wrapped: bool) {
-        let row = Row { cells, wrapped };
+        let row = Row::new(cells, wrapped);
         assert_eq!(Packed::new(&row).row(), row);
     }
 
@@ -318,10 +320,7 @@ mod tests {
         for cell in &mut cells[..80] {
             *cell = char_cell('x', 1);
         }
-        let packed = Packed::new(&Row {
-            cells,
-            wrapped: false,
-        });
+        let packed = Packed::new(&Row::new(cells, false));
         assert_eq!(packed.runs.len(), 1);
         assert_eq!(packed.text.len(), 80);
     }

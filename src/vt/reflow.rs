@@ -2,17 +2,27 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 use super::grid::trim_end;
 use super::{Cell, CellKind, Packed};
 
 /// One grid line. `wrapped` says the text ran on into the next row because
 /// it hit the edge, so a resize can join them back up and break them again.
-#[derive(Clone, Debug, PartialEq)]
+/// `used`: no cell at or past it was written since the row was blank, so a
+/// scroll packs and clears only that far. any write through `DerefMut`
+/// counts the whole row.
+#[derive(Clone, Debug)]
 pub(crate) struct Row {
     pub(crate) cells: Vec<Cell>,
     pub(crate) wrapped: bool,
+    used: usize,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells == other.cells && self.wrapped == other.wrapped
+    }
 }
 
 impl Row {
@@ -20,7 +30,41 @@ impl Row {
         Self {
             cells: vec![Cell::blank(); cols],
             wrapped: false,
+            used: 0,
         }
+    }
+
+    pub(crate) fn new(cells: Vec<Cell>, wrapped: bool) -> Self {
+        let used = cells.len();
+        Self {
+            cells,
+            wrapped,
+            used,
+        }
+    }
+
+    /// writes one cell; the print path.
+    pub(crate) fn set(&mut self, col: usize, cell: Cell) {
+        self.cells[col] = cell;
+        self.used = self.used.max(col + 1);
+    }
+
+    /// plain blanks over `range`; nothing new is written past `used`.
+    pub(crate) fn blank_range(&mut self, range: Range<usize>) {
+        self.cells[range].fill(Cell::blank());
+    }
+
+    /// the cells that may not be blank.
+    pub(crate) fn used_cells(&self) -> &[Cell] {
+        &self.cells[..self.used.min(self.cells.len())]
+    }
+
+    /// blank again, for a row coming back in at the bottom.
+    pub(crate) fn reuse(&mut self) {
+        let used = self.used.min(self.cells.len());
+        self.cells[..used].fill(Cell::blank());
+        self.used = 0;
+        self.wrapped = false;
     }
 }
 
@@ -34,6 +78,7 @@ impl Deref for Row {
 
 impl DerefMut for Row {
     fn deref_mut(&mut self) -> &mut Vec<Cell> {
+        self.used = usize::MAX;
         &mut self.cells
     }
 }
@@ -83,7 +128,9 @@ pub(crate) fn reflow(
         if i == top_row {
             marks[1] = Some(line.len());
         }
-        let Row { mut cells, wrapped } = row;
+        let Row {
+            mut cells, wrapped, ..
+        } = row;
         if !wrapped {
             cells.truncate(trim_end(&cells));
         }
@@ -131,10 +178,7 @@ fn split(
     let mut found = [None; 2];
     let push_full = |out: &mut Vec<Row>, row: &mut Vec<Cell>| {
         row.resize(cols, Cell::blank());
-        out.push(Row {
-            cells: mem::replace(row, Vec::with_capacity(cols)),
-            wrapped: true,
-        });
+        out.push(Row::new(mem::replace(row, Vec::with_capacity(cols)), true));
     };
     let len = line.len();
     let mut cells = line.into_iter().peekable();
@@ -182,10 +226,7 @@ fn split(
         found[slot] = Some((out.len(), col));
     }
     row.resize(cols, Cell::blank());
-    out.push(Row {
-        cells: row,
-        wrapped: false,
-    });
+    out.push(Row::new(row, false));
     (out, found)
 }
 

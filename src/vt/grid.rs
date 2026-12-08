@@ -115,8 +115,12 @@ impl Vt {
         }
         self.break_wide_at(row, start);
         self.break_wide_at(row, end.saturating_sub(1));
-        for cell in &mut self.screen[row][start..end] {
-            *cell = blank.clone();
+        if *blank == Cell::blank() {
+            self.screen[row].blank_range(start..end);
+        } else {
+            for cell in &mut self.screen[row][start..end] {
+                *cell = blank.clone();
+            }
         }
         if end == self.cols {
             // nothing runs on from an erased edge
@@ -390,9 +394,10 @@ impl Vt {
         if w == 2 && self.cx + 1 < self.cols {
             self.break_wide_at(self.cy, self.cx + 1);
         }
-        self.screen[self.cy][self.cx] = self.pen.cell_with_width(ch, w);
+        let cell = self.pen.cell_with_width(ch, w);
+        self.screen[self.cy].set(self.cx, cell);
         if w == 2 && self.cx + 1 < self.cols {
-            self.screen[self.cy][self.cx + 1] = Cell::continuation();
+            self.screen[self.cy].set(self.cx + 1, Cell::continuation());
             self.cx += 2;
         } else {
             self.cx += 1;
@@ -434,8 +439,7 @@ impl Vt {
             }
         }
         // the row that left comes back in as the new blank one
-        top.cells.fill(Cell::blank());
-        top.wrapped = false;
+        top.reuse();
         self.screen.insert(self.scroll_bottom, top);
         self.unwrap_row(self.scroll_top.checked_sub(1));
     }
