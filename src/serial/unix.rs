@@ -114,6 +114,12 @@ const EAGAIN_MAC: i32 = 35;
 /// how long one read waits for bytes before it looks at close.
 const READ_WAIT_MS: c_int = 100;
 
+/// `nfds_t`: unsigned long on linux, unsigned int on the bsds and macos.
+#[cfg(target_os = "linux")]
+type Nfds = c_ulong;
+#[cfg(not(target_os = "linux"))]
+type Nfds = u32;
+
 #[repr(C)]
 struct PollFd {
     fd: c_int,
@@ -126,7 +132,7 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, n: Nfds, timeout: c_int) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, action: c_int, t: *const Termios) -> c_int;

@@ -20,7 +20,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 type Pid = c_int;
 
@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char)
     -> c_int;
     fn waitpid(pid: Pid, status: *mut c_int, options: c_int) -> Pid;
+    fn poll(fds: *mut PollFd, n: Nfds, timeout: c_int) -> c_int;
     fn kill(pid: Pid, sig: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
 }
@@ -111,12 +112,83 @@ impl Drop for OwnedFd {
     }
 }
 
-struct FdReader(OwnedFd);
+/// `nfds_t`: unsigned long on linux, unsigned int on the bsds and macos.
+#[cfg(target_os = "linux")]
+type Nfds = c_ulong;
+#[cfg(not(target_os = "linux"))]
+type Nfds = u32;
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x1;
+/// how long the reader waits for output before it checks on the shell.
+const EXIT_CHECK_MS: c_int = 200;
+
+/// the shell's exit status, shared by the reader and the pty.
+type Status = Arc<Mutex<Option<ExitStatus>>>;
+
+/// reaps `pid` if it has exited, keeping the status for every later ask.
+fn reap(pid: Pid, status: &Status) -> io::Result<Option<ExitStatus>> {
+    let mut cached = status
+        .lock()
+        .map_err(|_| io::Error::other("pty exit status poisoned"))?;
+    if let Some(status) = *cached {
+        return Ok(Some(status));
+    }
+    let mut raw_status: c_int = 0;
+    let ret = unsafe { waitpid(pid, &mut raw_status, WNOHANG) };
+    if ret == 0 {
+        return Ok(None);
+    }
+    if ret < 0 {
+        // ECHILD: already reaped elsewhere: treat as exited-unknown.
+        if last_error().raw_os_error() == Some(10) {
+            return Ok(None);
+        }
+        return Err(last_error());
+    }
+    let decoded = decode_wait_status(raw_status);
+    *cached = Some(decoded);
+    Ok(Some(decoded))
+}
+
+/// reads the master. ends when every slave holder is gone, or once the
+/// shell exited and its last output is read: a background job still
+/// holding the slave doesn't keep the terminal open.
+struct FdReader {
+    fd: OwnedFd,
+    pid: Pid,
+    status: Status,
+}
+
+impl FdReader {
+    /// true when output is waiting, within `ms`.
+    fn ready(&self, ms: c_int) -> bool {
+        let mut pfd = PollFd {
+            fd: self.fd.0,
+            events: POLLIN,
+            revents: 0,
+        };
+        // any revents, hangup included, means read has something to say
+        unsafe { poll(&mut pfd, 1, ms) > 0 && pfd.revents != 0 }
+    }
+}
 
 impl io::Read for FdReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            let n = unsafe { read(self.0.0, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if !self.ready(EXIT_CHECK_MS) {
+                if matches!(reap(self.pid, &self.status), Ok(Some(_))) && !self.ready(0) {
+                    return Ok(0);
+                }
+                continue;
+            }
+            let n = unsafe { read(self.fd.0, buf.as_mut_ptr() as *mut c_void, buf.len()) };
             if n >= 0 {
                 return Ok(n as usize);
             }
@@ -297,7 +369,7 @@ pub(super) fn spawn(config: &SpawnConfig) -> io::Result<Box<dyn Pty>> {
         reader: Mutex::new(Some(OwnedFd(reader_fd))),
         master,
         pid,
-        exit_status: Mutex::new(None),
+        exit_status: Arc::new(Mutex::new(None)),
         input_closed: Mutex::new(false),
     }))
 }
@@ -306,14 +378,18 @@ struct InHousePty {
     reader: Mutex<Option<OwnedFd>>,
     master: OwnedFd,
     pid: Pid,
-    exit_status: Mutex<Option<ExitStatus>>,
+    exit_status: Status,
     input_closed: Mutex<bool>,
 }
 
 impl Pty for InHousePty {
     fn take_reader(&mut self) -> Option<Box<dyn io::Read + Send>> {
         let fd = self.reader.lock().ok()?.take()?;
-        Some(Box::new(FdReader(fd)))
+        Some(Box::new(FdReader {
+            fd,
+            pid: self.pid,
+            status: self.exit_status.clone(),
+        }))
     }
 
     fn write(&self, data: &[u8]) -> io::Result<()> {
@@ -359,28 +435,7 @@ impl Pty for InHousePty {
     }
 
     fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
-        let mut cached = self
-            .exit_status
-            .lock()
-            .map_err(|_| io::Error::other("pty exit status poisoned"))?;
-        if let Some(status) = *cached {
-            return Ok(Some(status));
-        }
-        let mut raw_status: c_int = 0;
-        let ret = unsafe { waitpid(self.pid, &mut raw_status, WNOHANG) };
-        if ret == 0 {
-            return Ok(None);
-        }
-        if ret < 0 {
-            // ECHILD: already reaped elsewhere: treat as exited-unknown.
-            if last_error().raw_os_error() == Some(10) {
-                return Ok(None);
-            }
-            return Err(last_error());
-        }
-        let status = decode_wait_status(raw_status);
-        *cached = Some(status);
-        Ok(Some(status))
+        reap(self.pid, &self.exit_status)
     }
 
     fn kill(&self) -> io::Result<()> {
@@ -457,7 +512,37 @@ fn decode_wait_status(status: c_int) -> ExitStatus {
 #[cfg(test)]
 mod tests {
     use super::decode_wait_status;
-    use crate::pty::ExitStatus;
+    use crate::pty::{ExitStatus, SpawnConfig, spawn};
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn output_ends_when_the_shell_exits_even_with_a_job_left() {
+        let mut pty = spawn(&SpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30 & echo bye".into()],
+            ..SpawnConfig::default()
+        })
+        .expect("spawns");
+        let mut reader = pty.take_reader().expect("reader");
+        let start = Instant::now();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = reader.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert!(String::from_utf8_lossy(&out).contains("bye"));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(pty.try_wait().ok().flatten(), Some(ExitStatus::Code(0)));
+    }
 
     #[test]
     fn decodes_normal_exit() {
