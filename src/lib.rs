@@ -190,14 +190,36 @@ impl Terminal {
         config: &SpawnConfig,
         on_output: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        let mut pty = pty::spawn(config)?;
+        let pty = pty::spawn(config)?;
+        Self::attach(
+            pty,
+            config.cols,
+            config.rows,
+            config.title.clone(),
+            on_output,
+        )
+    }
+
+    /// a terminal over any [`pty::Pty`]: a spawned shell, a serial port, or a
+    /// backend of the host's own. `on_output` as in [`Self::spawn_notify`].
+    ///
+    /// # Errors
+    ///
+    /// fails when the backend's reader was taken already.
+    pub fn attach(
+        mut pty: Box<dyn pty::Pty>,
+        cols: u16,
+        rows: u16,
+        title: Option<String>,
+        on_output: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         let reader = pty
             .take_reader()
             .ok_or_else(|| io::Error::other("pty produced no reader"))?;
 
-        let mut vt_inner = Vt::new(config.cols as usize, config.rows as usize);
-        if let Some(title) = &config.title {
-            vt_inner.set_title(title.clone());
+        let mut vt_inner = Vt::new(cols.max(1) as usize, rows.max(1) as usize);
+        if let Some(title) = title {
+            vt_inner.set_title(title);
         }
         let vt = Arc::new(Mutex::new(vt_inner));
         let version = Arc::new(AtomicU64::new(0));
